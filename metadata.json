@@ -1,0 +1,6 @@
+{
+  "name": "PC Keymapper Keys",
+  "description": "Low-latency Android keymapper and floating in-game HUD for scrcpy and USB gaming across FPS, MOBA, Fighting, and Racing titles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

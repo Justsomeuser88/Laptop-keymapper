@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">PC Keymapper Keys</string>
+    <string name="app_tagline">Seamless Gaming Across All Titles</string>
+    <string name="accessibility_service_description">Intercepts USB, UHID, and scrcpy keyboard events and converts them into low-latency multi-touch game controls across your screen.</string>
+    <string name="nav_cockpit">Cockpit</string>
+    <string name="nav_profiles">Profiles</string>
+    <string name="nav_macros">Macros</string>
+    <string name="nav_usb">scrcpy USB</string>
+    <string name="status_ready">READY</string>
+    <string name="status_active">ACTIVE</string>
+    <string name="status_standby">STANDBY</string>
+    <string name="status_missing">REQUIRED</string>
+    <string name="action_launch_hud">Launch Floating HUD</string>
+    <string name="action_stop_hud">Stop Floating HUD</string>
+    <string name="action_open_sandbox">Open Touch Sandbox</string>
+    <string name="action_start_bridge">Start USB Bridge</string>
+    <string name="action_stop_bridge">Stop USB Bridge</string>
+    <string name="action_copy_command">Copy Command</string>
+    <string name="action_export_script">Export Script</string>
+    <string name="action_export_json">Export JSON</string>
+    <string name="action_import_json">Import JSON</string>
+    <string name="action_save_play">Save &amp; Play</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="notification_channel_hud">Floating HUD &amp; USB Bridge</string>
+    <string name="notification_hud_title">PC Keymapper Keys Active</string>
+    <string name="notification_hud_text">Floating game HUD and low-latency input engine running.</string>
+    <string name="notification_bridge_title">USB ADB Bridge Listening</string>
+    <string name="notification_bridge_text">Listening on 127.0.0.1:27189 (TCP/UDP) for laptop input.</string>
+</resources>
