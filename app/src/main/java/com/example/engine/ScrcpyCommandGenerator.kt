@@ -22,21 +22,28 @@ object ScrcpyCommandGenerator {
         return parts.joinToString(" ")
     }
 
+    fun buildOneClickLauncherCommand(config: ScrcpyConfig): String {
+        val fwd = buildAdbForwardCommand(config.tcpBridgePort)
+        val scrcpy = buildScrcpyCommand(config)
+        return "$fwd && $scrcpy"
+    }
+
     fun buildPythonBridgeScript(port: Int = 27189): String = """
 #!/usr/bin/env python3
 \"\"\"
-PC Keymapper Keys — Low-Latency USB ADB Companion Bridge
-========================================================
+PC Keymapper Keys — Low-Latency USB ADB Companion Bridge (v2)
+=============================================================
 Streams raw laptop keyboard & mouse deltas directly to PC Keymapper Keys
-over the exact same USB cable used by scrcpy (sub-2ms latency, zero Wi-Fi lag).
+over the exact same USB cable used by scrcpy (sub-2ms latency, auto-reconnect,
+and F8 infinite 360-degree FPS cursor lock).
 
 Quick Start (Windows / macOS / Linux):
   1. pip install pynput
   2. adb forward tcp:$port tcp:$port
   3. python pc_keymapper_bridge.py
 
-Controls:
-  F8  -> Toggle FPS Mouse-Look Lock
+In-Game Hotkeys:
+  F8  -> Toggle Infinite 360-Degree FPS Cursor-Lock Centering
   F9  -> Show / Hide In-Game Key Overlay (Ghost Mode)
   F10 -> Panic Clear All Virtual Touches
 \"\"\"
@@ -87,35 +94,51 @@ MOUSE_BTN_MAP = {
 
 class UsbBridgeClient:
     def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = None
         self.lock = threading.Lock()
+        self.mouse_ctrl = mouse.Controller()
         self.last_mouse = None
+        self.mouse_locked = False
+        self.lock_anchor = (640, 360)
+        self.ignoring_warp = False
         self.running = True
+        self.connected = False
 
-    def connect(self):
-        print(f"[PC Keymapper Keys] Connecting to {HOST}:{PORT} over ADB USB...")
-        self.sock.connect((HOST, PORT))
-        print("[PC Keymapper Keys] CONNECTED! Sub-2ms USB tunnel active.")
-        threading.Thread(target=self._recv_loop, daemon=True).start()
-        threading.Thread(target=self._ping_loop, daemon=True).start()
+    def connect_forever(self):
+        while self.running:
+            if not self.connected:
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    s.connect((HOST, PORT))
+                    self.sock = s
+                    self.connected = True
+                    print(f"[PC Keymapper Keys] CONNECTED to {HOST}:{PORT} (Sub-2ms USB tunnel active)")
+                    threading.Thread(target=self._recv_loop, daemon=True).start()
+                except OSError:
+                    time.sleep(1.5)
+                    continue
+            time.sleep(0.5)
 
     def send_line(self, line: str):
+        if not self.connected or self.sock is None:
+            return
         with self.lock:
             try:
                 self.sock.sendall((line + "\\n").encode("ascii"))
             except OSError:
-                self.running = False
+                self.connected = False
 
     def _ping_loop(self):
         while self.running:
-            ts = int(time.perf_counter() * 1000)
-            self.send_line(f"P|{ts}")
+            if self.connected:
+                ts = int(time.perf_counter() * 1000)
+                self.send_line(f"P|{ts}")
             time.sleep(0.5)
 
     def _recv_loop(self):
         buf = b""
-        while self.running:
+        while self.running and self.connected:
             try:
                 chunk = self.sock.recv(512)
                 if not chunk:
@@ -130,7 +153,8 @@ class UsbBridgeClient:
                         self.send_line(f"R|{rtt:.2f}")
             except OSError:
                 break
-        self.running = False
+        self.connected = False
+        print("[PC Keymapper Keys] Connection dropped — waiting to auto-reconnect...")
 
     def resolve_key(self, key):
         if key in SPECIAL_MAP:
@@ -141,17 +165,41 @@ class UsbBridgeClient:
         return None
 
     def run(self):
+        threading.Thread(target=self.connect_forever, daemon=True).start()
+        threading.Thread(target=self._ping_loop, daemon=True).start()
+        print(f"[PC Keymapper Keys] Waiting for phone on {HOST}:{PORT} (run 'adb forward tcp:{PORT} tcp:{PORT}')...")
+
         def on_press(key):
             code = self.resolve_key(key)
+            if code == 138:  # F8 toggles infinite FPS cursor lock
+                self.mouse_locked = not self.mouse_locked
+                if self.mouse_locked:
+                    self.lock_anchor = self.mouse_ctrl.position
+                    self.last_mouse = self.lock_anchor
+                self.send_line(f"L|{1 if self.mouse_locked else 0}")
+                print(f"[PC Keymapper Keys] FPS Cursor Lock: {'ON' if self.mouse_locked else 'OFF'}")
+                return
             if code is not None:
                 self.send_line(f"K|{code}|1|{int(time.perf_counter()*1000)}")
 
         def on_release(key):
             code = self.resolve_key(key)
-            if code is not None:
+            if code is not None and code != 138:
                 self.send_line(f"K|{code}|0|{int(time.perf_counter()*1000)}")
 
         def on_move(x, y):
+            if self.ignoring_warp:
+                self.ignoring_warp = False
+                return
+            if self.mouse_locked:
+                ax, ay = self.lock_anchor
+                dx = x - ax
+                dy = y - ay
+                if dx != 0 or dy != 0:
+                    self.send_line(f"M|{dx:.1f}|{dy:.1f}|{int(time.perf_counter()*1000)}")
+                    self.ignoring_warp = True
+                    self.mouse_ctrl.position = (ax, ay)
+                return
             if self.last_mouse is None:
                 self.last_mouse = (x, y)
                 return
@@ -177,8 +225,6 @@ class UsbBridgeClient:
             ml.join()
 
 if __name__ == "__main__":
-    client = UsbBridgeClient()
-    client.connect()
-    client.run()
+    UsbBridgeClient().run()
 """.trimIndent()
 }

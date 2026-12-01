@@ -13,15 +13,27 @@ import com.example.KeymapperApp
 import com.example.data.model.ActiveTouchPoint
 import com.example.data.model.InputSourceType
 import com.example.engine.TouchGestureDispatcher
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispatcher {
 
     private val engine by lazy { (application as KeymapperApp).runtimeEngine }
 
+    // Continuous multi-touch stroke tracker (API 26+) so simultaneous WASD + Aim + Fire never cancel each other
+    private val liveStrokes = ConcurrentHashMap<Int, TrackedStroke>()
+    private val dispatchInFlight = AtomicBoolean(false)
+
+    private data class TrackedStroke(
+        val stroke: GestureDescription.StrokeDescription,
+        val lastX: Float,
+        val lastY: Float
+    )
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         engine.registerGestureDispatcher(this)
-        engine.appendLog(InputSourceType.SCRCPY_UHID, "Accessibility Touch Engine CONNECTED")
+        engine.appendLog(InputSourceType.SCRCPY_UHID, "Accessibility Multi-Touch Engine CONNECTED")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -34,17 +46,19 @@ class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispat
     }
 
     override fun onInterrupt() {
+        releaseAllPointers()
         engine.panicReleaseAll()
     }
 
     override fun onDestroy() {
+        releaseAllPointers()
         engine.panicReleaseAll()
         engine.registerGestureDispatcher(null)
         super.onDestroy()
     }
 
     /**
-     * Intentionally accepts BOTH physical/UHID keyboard devices AND virtual scrcpy events
+     * Accepts BOTH physical/UHID keyboard devices AND virtual scrcpy events
      * (deviceId == -1 / KeyCharacterMap.VIRTUAL_KEYBOARD) so scrcpy works with or without --keyboard=uhid.
      */
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -52,7 +66,6 @@ class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispat
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
             return super.onKeyEvent(event)
         }
-        // Ignore auto-repeat down events to keep latency clean and avoid duplicate taps
         if (action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
             return engine.overlayState.value.isOverlayActive
         }
@@ -93,13 +106,16 @@ class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispat
     }
 
     override fun dispatchTap(xRatio: Float, yRatio: Float, durationMs: Long) {
+        if (liveStrokes.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Active continuous multi-touch frame compositor will include the tap seamlessly
+            return
+        }
         val (w, h) = screenDimensions()
         val px = (xRatio.coerceIn(0.01f, 0.99f) * w)
         val py = (yRatio.coerceIn(0.01f, 0.99f) * h)
         val path = Path().apply { moveTo(px, py) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(15L, 2000L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     override fun dispatchSwipe(
@@ -119,8 +135,7 @@ class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispat
             lineTo(ex, ey)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(18L, 1500L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     override fun dispatchDragSegment(
@@ -130,24 +145,113 @@ class KeymapperAccessibilityService : AccessibilityService(), TouchGestureDispat
         endY: Float,
         durationMs: Long
     ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && liveStrokes.isNotEmpty()) {
+            // Handled cohesively by syncActivePointers so simultaneous fingers stay unbroken
+            return
+        }
         dispatchSwipe(startX, startY, endX, endY, durationMs)
     }
 
-    override fun dispatchMultiPoints(points: List<ActiveTouchPoint>) {
-        if (points.isEmpty()) return
+    /**
+     * Synchronized Multi-Touch Compositor:
+     * Merges all currently held virtual fingers (WASD stick, FPS camera look, Hold/ADS, Racing steer,
+     * MOBA skill-shot, Tap/Turbo) into one unified multi-stroke GestureDescription with willContinue = true
+     * on API 26+, preventing Android from cancelling held movement when another button is pressed.
+     */
+    override fun syncActivePointers(points: List<ActiveTouchPoint>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!dispatchInFlight.compareAndSet(false, true)) return
+
         val (w, h) = screenDimensions()
         val builder = GestureDescription.Builder()
-        points.take(5).forEach { pt ->
-            val sx = pt.originXRatio.coerceIn(0.01f, 0.99f) * w
-            val sy = pt.originYRatio.coerceIn(0.01f, 0.99f) * h
-            val ex = pt.xRatio.coerceIn(0.01f, 0.99f) * w
-            val ey = pt.yRatio.coerceIn(0.01f, 0.99f) * h
-            val path = Path().apply {
-                moveTo(sx, sy)
-                if (sx != ex || sy != ey) lineTo(ex, ey)
+        var strokeCount = 0
+        val currentIds = points.map { it.pointerId }.toSet()
+        val nextMap = HashMap<Int, TrackedStroke>()
+
+        // 1. Continue or start every active pointer (up to 10 OS max)
+        points.take(10).forEach { pt ->
+            val tx = pt.xRatio.coerceIn(0.01f, 0.99f) * w
+            val ty = pt.yRatio.coerceIn(0.01f, 0.99f) * h
+            val prev = liveStrokes[pt.pointerId]
+
+            val stroke = if (prev != null) {
+                val path = Path().apply {
+                    moveTo(prev.lastX, prev.lastY)
+                    if (prev.lastX != tx || prev.lastY != ty) lineTo(tx, ty)
+                }
+                prev.stroke.continueStroke(path, 0L, FRAME_DURATION_MS, true)
+            } else {
+                val ox = pt.originXRatio.coerceIn(0.01f, 0.99f) * w
+                val oy = pt.originYRatio.coerceIn(0.01f, 0.99f) * h
+                val path = Path().apply {
+                    moveTo(ox, oy)
+                    if (ox != tx || oy != ty) lineTo(tx, ty)
+                }
+                GestureDescription.StrokeDescription(path, 0L, FRAME_DURATION_MS, true)
             }
-            builder.addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
+            builder.addStroke(stroke)
+            nextMap[pt.pointerId] = TrackedStroke(stroke, tx, ty)
+            strokeCount++
         }
-        dispatchGesture(builder.build(), null, null)
+
+        // 2. Cleanly lift pointers that were released since the previous frame
+        liveStrokes.forEach { (id, prev) ->
+            if (!currentIds.contains(id) && strokeCount < 10) {
+                val liftPath = Path().apply { moveTo(prev.lastX, prev.lastY) }
+                val liftStroke = prev.stroke.continueStroke(liftPath, 0L, 12L, false)
+                builder.addStroke(liftStroke)
+                strokeCount++
+            }
+        }
+
+        liveStrokes.clear()
+        liveStrokes.putAll(nextMap)
+
+        if (strokeCount == 0) {
+            dispatchInFlight.set(false)
+            return
+        }
+
+        val dispatched = dispatchGesture(
+            builder.build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    dispatchInFlight.set(false)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    liveStrokes.clear()
+                    dispatchInFlight.set(false)
+                }
+            },
+            null
+        )
+        if (!dispatched) {
+            liveStrokes.clear()
+            dispatchInFlight.set(false)
+        }
+    }
+
+    override fun releaseAllPointers() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && liveStrokes.isNotEmpty()) {
+            val builder = GestureDescription.Builder()
+            var count = 0
+            liveStrokes.values.take(10).forEach { prev ->
+                val path = Path().apply { moveTo(prev.lastX, prev.lastY) }
+                builder.addStroke(prev.stroke.continueStroke(path, 0L, 12L, false))
+                count++
+            }
+            liveStrokes.clear()
+            if (count > 0) {
+                runCatching { dispatchGesture(builder.build(), null, null) }
+            }
+        } else {
+            liveStrokes.clear()
+        }
+        dispatchInFlight.set(false)
+    }
+
+    companion object {
+        private const val FRAME_DURATION_MS = 22L
     }
 }

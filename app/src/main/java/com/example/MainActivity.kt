@@ -7,7 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -55,6 +57,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.model.KeyCodeCatalog
 import com.example.ui.screens.CockpitScreen
 import com.example.ui.screens.MacrosAndTuningScreen
 import com.example.ui.screens.ProfilesScreen
@@ -153,6 +156,54 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private var lastMouseX = Float.NaN
+    private var lastMouseY = Float.NaN
+
+    /**
+     * Forward scrcpy --mouse=uhid mouse hover deltas, scroll wheel, and mouse buttons
+     * into the runtime engine for live testing in the Touch Sandbox.
+     */
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_SCROLL -> {
+                    val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    if (vScroll != 0f) {
+                        val code = if (vScroll > 0f) KeyCodeCatalog.MOUSE_WHEEL_UP else KeyCodeCatalog.MOUSE_WHEEL_DOWN
+                        viewModel.dispatchSandboxKey(code, true)
+                        viewModel.dispatchSandboxKey(code, false)
+                    }
+                }
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    val x = ev.x
+                    val y = ev.y
+                    if (!lastMouseX.isNaN() && !lastMouseY.isNaN()) {
+                        val dx = x - lastMouseX
+                        val dy = y - lastMouseY
+                        if (dx != 0f || dy != 0f) {
+                            viewModel.dispatchSandboxMouseDelta(dx, dy)
+                        }
+                    }
+                    lastMouseX = x
+                    lastMouseY = y
+                }
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val isDown = ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                    val code = when (ev.actionButton) {
+                        MotionEvent.BUTTON_PRIMARY -> KeyCodeCatalog.MOUSE_LEFT
+                        MotionEvent.BUTTON_SECONDARY -> KeyCodeCatalog.MOUSE_RIGHT
+                        MotionEvent.BUTTON_TERTIARY -> KeyCodeCatalog.MOUSE_MIDDLE
+                        else -> null
+                    }
+                    if (code != null) {
+                        viewModel.dispatchSandboxKey(code, isDown)
+                    }
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     private fun openOverlaySettings() {

@@ -42,7 +42,8 @@ interface TouchGestureDispatcher {
     fun dispatchTap(xRatio: Float, yRatio: Float, durationMs: Long = 35L)
     fun dispatchSwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 75L)
     fun dispatchDragSegment(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 45L)
-    fun dispatchMultiPoints(points: List<ActiveTouchPoint>)
+    fun syncActivePointers(points: List<ActiveTouchPoint>)
+    fun releaseAllPointers()
 }
 
 class KeymapRuntimeEngine(
@@ -65,6 +66,7 @@ class KeymapRuntimeEngine(
     private val macroJobs = ConcurrentHashMap<Long, Job>()
     private var steeringJob: Job? = null
     private var recoilJob: Job? = null
+    private var compositorJob: Job? = null
 
     // FPS Mouse-look virtual finger position (normalized)
     @Volatile private var aimFingerX = 0.64f
@@ -178,6 +180,21 @@ class KeymapRuntimeEngine(
 
     fun setMenuExpanded(expanded: Boolean) {
         _overlayState.update { it.copy(isMenuExpanded = expanded) }
+    }
+
+    fun toggleRecoilStabilizer(): Boolean {
+        val active = _overlayState.value.activeProfile ?: return false
+        val next = !active.recoilEnabled
+        val updated = active.copy(recoilEnabled = next)
+        _overlayState.update { it.copy(activeProfile = updated) }
+        engineScope.launch {
+            repository.updateProfile(updated)
+        }
+        appendLog(
+            _telemetry.value.activeSource.takeIf { it != InputSourceType.IDLE } ?: InputSourceType.SCRCPY_UHID,
+            if (next) "Recoil Stabilizer ARMED (${(active.recoilStrength * 100).toInt()}%)" else "Recoil Stabilizer OFF"
+        )
+        return next
     }
 
     fun setUsbBridgeStatus(running: Boolean, clientConnected: Boolean, port: Int = 27189) {
@@ -427,6 +444,9 @@ class KeymapRuntimeEngine(
         steeringJob = null
         recoilJob?.cancel()
         recoilJob = null
+        compositorJob?.cancel()
+        compositorJob = null
+        gestureDispatcher?.releaseAllPointers()
         currentSteerRaw = 0f
         aimFingerActive = false
         _telemetry.update {
@@ -843,6 +863,23 @@ class KeymapRuntimeEngine(
                 pressedKeyCodes = pressedKeys.toSet(),
                 activeTouches = touches
             )
+        }
+        if (touches.isNotEmpty()) {
+            ensureCompositorLoop()
+        } else {
+            gestureDispatcher?.syncActivePointers(emptyList())
+        }
+    }
+
+    private fun ensureCompositorLoop() {
+        if (compositorJob?.isActive == true) return
+        compositorJob = engineScope.launch {
+            while (isActive) {
+                val snapshot = activeTouches.values.toList()
+                gestureDispatcher?.syncActivePointers(snapshot)
+                if (snapshot.isEmpty()) break
+                delay(18L)
+            }
         }
     }
 

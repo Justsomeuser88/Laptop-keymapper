@@ -70,12 +70,14 @@ class FloatingOverlayService : Service() {
     private var dockParams: WindowManager.LayoutParams? = null
     private var commandBarScroll: HorizontalScrollView? = null
     private var addPaletteScroll: HorizontalScrollView? = null
+    private var inspectorScroll: HorizontalScrollView? = null
     private var inspectorBar: LinearLayout? = null
 
     private var pillLabelView: TextView? = null
     private var editBtnView: TextView? = null
     private var hideBtnView: TextView? = null
     private var opacityBtnView: TextView? = null
+    private var recoilBtnView: TextView? = null
     private var profileBtnView: TextView? = null
     private var latencyBadgeView: TextView? = null
 
@@ -233,7 +235,7 @@ class FloatingOverlayService : Service() {
                 awaitingRebindForId = null
                 engine.onCaptureNextKey = null
                 addPaletteScroll?.visibility = View.GONE
-                inspectorBar?.visibility = View.GONE
+                inspectorScroll?.visibility = View.GONE
             }
         }.also { editBtnView = it }
 
@@ -243,7 +245,7 @@ class FloatingOverlayService : Service() {
             }
             showAddPalette = !showAddPalette
             selectedBinding = null
-            inspectorBar?.visibility = View.GONE
+            inspectorScroll?.visibility = View.GONE
             addPaletteScroll?.visibility = if (showAddPalette) View.VISIBLE else View.GONE
         }
 
@@ -261,6 +263,10 @@ class FloatingOverlayService : Service() {
             }
             engine.setHudOpacity(next)
         }.also { opacityBtnView = it }
+
+        val recoilBtn = makeHudChip("REC", COLOR_TEXT_MUTED) {
+            engine.toggleRecoilStabilizer()
+        }.also { recoilBtnView = it }
 
         val profileBtn = makeHudChip("PROFILE", COLOR_TEXT) {
             val profiles = engine.overlayState.value.allProfiles
@@ -281,7 +287,7 @@ class FloatingOverlayService : Service() {
             stopSelf()
         }
 
-        listOf(editBtn, addBtn, hideBtn, opacityBtn, profileBtn, panicBtn, closeBtn).forEach {
+        listOf(editBtn, addBtn, hideBtn, opacityBtn, recoilBtn, profileBtn, panicBtn, closeBtn).forEach {
             cmdRow.addView(it)
         }
 
@@ -319,16 +325,22 @@ class FloatingOverlayService : Service() {
         addPaletteScroll = paletteScroll
         root.addView(paletteScroll)
 
-        // Sub-Row: Inline Selected Key Inspector (Rebind, Size-, Size+, Delete)
+        // Sub-Row: Inline Selected Key Inspector (Rebind, Quick Keys, Size-, Size+, Delete)
         val inspector = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = pillBackground(COLOR_GRAPHITE_DARK, COLOR_AMBER, dp(12))
             setPadding(dp(8), dp(5), dp(8), dp(5))
-            visibility = View.GONE
         }
         inspectorBar = inspector
-        root.addView(inspector)
+        val inspScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+            addView(inspector)
+        }
+        inspectorScroll = inspScroll
+        root.addView(inspScroll)
 
         val dParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -426,7 +438,7 @@ class FloatingOverlayService : Service() {
         commandBarScroll?.visibility = if (state.isMenuExpanded) View.VISIBLE else View.GONE
         if (!state.isMenuExpanded) {
             addPaletteScroll?.visibility = View.GONE
-            inspectorBar?.visibility = View.GONE
+            inspectorScroll?.visibility = View.GONE
         }
 
         editBtnView?.text = if (state.isEditMode) "SAVE" else "EDIT"
@@ -436,6 +448,9 @@ class FloatingOverlayService : Service() {
         hideBtnView?.setTextColor(if (state.showKeyBadges) COLOR_TEXT else COLOR_AMBER)
 
         opacityBtnView?.text = "${(state.hudOpacity * 100).toInt()}%"
+        val recoilOn = state.activeProfile?.recoilEnabled == true
+        recoilBtnView?.text = if (recoilOn) "REC ON" else "REC"
+        recoilBtnView?.setTextColor(if (recoilOn) COLOR_EMERALD else COLOR_TEXT_MUTED)
         profileBtnView?.text = state.activeProfile?.genre?.shortTag ?: "PROF"
 
         // Keep selected binding synchronized with latest Room state
@@ -480,13 +495,14 @@ class FloatingOverlayService : Service() {
 
     private fun refreshInspectorBar() {
         val bar = inspectorBar ?: return
+        val scroll = inspectorScroll ?: return
         val sel = selectedBinding
         if (sel == null || !engine.overlayState.value.isEditMode) {
-            bar.visibility = View.GONE
+            scroll.visibility = View.GONE
             return
         }
         bar.removeAllViews()
-        bar.visibility = View.VISIBLE
+        scroll.visibility = View.VISIBLE
 
         val title = TextView(this).apply {
             text = "${sel.keyLabel} (${sel.type.badgeCode})"
@@ -511,6 +527,28 @@ class FloatingOverlayService : Service() {
             }
         )
 
+        // One-tap common rebind chips right inside the floating in-game inspector
+        val quickKeys = listOf(
+            KeyCodeCatalog.MOUSE_LEFT to "LMB",
+            KeyCodeCatalog.MOUSE_RIGHT to "RMB",
+            KeyEvent.KEYCODE_SPACE to "SPACE",
+            KeyEvent.KEYCODE_Q to "Q",
+            KeyEvent.KEYCODE_E to "E",
+            KeyEvent.KEYCODE_R to "R",
+            KeyEvent.KEYCODE_F to "F"
+        )
+        quickKeys.forEach { (code, lbl) ->
+            bar.addView(
+                makeHudChip(lbl, if (sel.primaryKeyCode == code) COLOR_AMBER else COLOR_TEXT_MUTED) {
+                    awaitingRebindForId = null
+                    engine.onCaptureNextKey = null
+                    scope.launch {
+                        repository.updateBinding(sel.copy(primaryKeyCode = code, keyLabel = lbl))
+                    }
+                }
+            )
+        }
+
         bar.addView(
             makeHudChip("SIZE -", COLOR_TEXT) {
                 scope.launch {
@@ -531,7 +569,7 @@ class FloatingOverlayService : Service() {
                 awaitingRebindForId = null
                 engine.onCaptureNextKey = null
                 scope.launch { repository.deleteBinding(sel.id) }
-                bar.visibility = View.GONE
+                scroll.visibility = View.GONE
             }
         )
     }

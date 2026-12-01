@@ -292,8 +292,8 @@ fun ScrcpyUsbScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(adbFwdCmd))
-                            onShowMessage("Copied ADB forward command")
+                            clipboard.setText(AnnotatedString(ScrcpyCommandGenerator.buildOneClickLauncherCommand(config)))
+                            onShowMessage("Copied 1-click ADB + scrcpy launch command")
                         },
                         modifier = Modifier
                             .height(46.dp)
@@ -301,7 +301,7 @@ fun ScrcpyUsbScreen(
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, ScopeCyan.copy(alpha = 0.6f))
                     ) {
-                        Text("Copy ADB Fwd", color = ScopeCyan)
+                        Text("1-Click ADB+scrcpy", color = ScopeCyan)
                     }
                 }
             }
